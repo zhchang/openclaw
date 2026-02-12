@@ -1,6 +1,7 @@
 import { completeSimple, type TextContent } from "@mariozechner/pi-ai";
 import { EdgeTTS } from "node-edge-tts";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -134,6 +135,7 @@ type TtsUserPrefs = {
     provider?: TtsProvider;
     maxLength?: number;
     summarize?: boolean;
+    fishStyles?: Record<string, { referenceId?: string; keywords?: unknown }>;
   };
 };
 
@@ -151,6 +153,7 @@ type ResolvedTtsModelOverrides = {
 type TtsDirectiveOverrides = {
   ttsText?: string;
   provider?: TtsProvider;
+  fishStyle?: string;
   openai?: {
     voice?: string;
     model?: string;
@@ -481,7 +484,18 @@ function resolveOutputFormat(channelId?: string | null) {
 }
 
 function resolveChannelId(channel: string | undefined): ChannelId | null {
-  return channel ? normalizeChannelId(channel) : null;
+  if (!channel) {
+    return null;
+  }
+  const direct = normalizeChannelId(channel);
+  if (direct) {
+    return direct;
+  }
+  const base = channel.split(/[/:]/)[0]?.trim();
+  if (base) {
+    return normalizeChannelId(base);
+  }
+  return null;
 }
 
 function resolveEdgeOutputFormat(config: ResolvedTtsConfig): string {
@@ -637,6 +651,18 @@ function parseTtsDirectives(
               overrides.provider = rawValue;
             } else {
               warnings.push(`unsupported provider "${rawValue}"`);
+            }
+            break;
+          case "accent":
+          case "dialect":
+          case "fish_style":
+          case "fishstyle":
+          case "style_fish":
+            if (!policy.allowVoice) {
+              break;
+            }
+            if (overrides.fishStyle == null) {
+              overrides.fishStyle = rawValue;
             }
             break;
           case "voice":
@@ -817,6 +843,207 @@ function parseTtsDirectives(
     overrides,
     warnings,
   };
+}
+
+const FISH_REFERENCE_LOOKUP_URL = process.env.FISH_TG_TTS_WORKER_URL || "http://127.0.0.1:18798";
+
+type FishStyleDescriptor = {
+  label: string;
+  id: string;
+};
+
+function resolveFishStylesFromPrefs(prefsPath: string) {
+  const prefs = readPrefs(prefsPath);
+  const styles = prefs.tts?.fishStyles;
+  if (!styles || typeof styles !== "object") {
+    return [] as { name: string; referenceId: string; keywords: string[] }[];
+  }
+  return Object.entries(styles)
+    .map(([name, entry]) => {
+      const record = entry as { referenceId?: string; keywords?: unknown };
+      const referenceId = record?.referenceId;
+      const keywords = Array.isArray(record?.keywords)
+        ? record.keywords.filter((k) => typeof k === "string")
+        : [];
+      return {
+        name,
+        referenceId: typeof referenceId === "string" ? referenceId : "",
+        keywords,
+      };
+    })
+    .filter((s) => s.referenceId && s.keywords.length > 0);
+}
+
+function resolveFishReferenceIdFromText(
+  prefsPath: string,
+  text?: string,
+): FishStyleDescriptor | null {
+  const source = String(text ?? "");
+  const styles = resolveFishStylesFromPrefs(prefsPath);
+  for (const style of styles) {
+    for (const keyword of style.keywords) {
+      if (keyword && source.includes(keyword)) {
+        return { label: style.name, id: style.referenceId };
+      }
+    }
+  }
+  return null;
+}
+
+function resolveFishReferenceIdFromStyle(
+  prefsPath: string,
+  styleInput?: string,
+): FishStyleDescriptor | null {
+  const raw = String(styleInput ?? "").trim();
+  if (!raw) {
+    return null;
+  }
+  const styles = resolveFishStylesFromPrefs(prefsPath);
+  for (const style of styles) {
+    if (style.name === raw) {
+      return { label: style.name, id: style.referenceId };
+    }
+  }
+  return resolveFishReferenceIdFromText(prefsPath, raw);
+}
+
+async function voiceChainWorkerTTS(params: {
+  text: string;
+  outputPath: string;
+  config: ResolvedTtsConfig["edge"];
+  fishReferenceId?: string;
+}): Promise<{ durationSec?: number }> {
+  const { text, outputPath, config, fishReferenceId } = params;
+  logVerbose(`TTS: telegram voice-chain worker request → ${outputPath}`);
+
+  const res = await fetch(`${FISH_REFERENCE_LOOKUP_URL}/tts_fish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text,
+      fishReferenceId: fishReferenceId || undefined,
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`fish worker error (${res.status}): ${body || res.statusText}`);
+  }
+  const json = (await res.json()) as {
+    ok?: boolean;
+    audioPath?: string;
+    durationSec?: number;
+  };
+  if (!json?.ok || !json?.audioPath) {
+    throw new Error(`fish worker bad response: ${JSON.stringify(json)}`);
+  }
+  copyFileSync(json.audioPath, outputPath);
+  return {
+    durationSec: typeof json.durationSec === "number" ? json.durationSec : undefined,
+  };
+}
+
+function splitTtsTextIntoChunks(text: string) {
+  const cleaned = String(text ?? "").trim();
+  if (!cleaned) {
+    return [] as string[];
+  }
+  const parts = cleaned
+    .split(/(?<=[。！？!?\n])\s*/g)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const chunks: string[] = [];
+  let buf = "";
+  const flush = () => {
+    const v = buf.trim();
+    if (v) {
+      chunks.push(v);
+    }
+    buf = "";
+  };
+  const TARGET = 180;
+  const HARD = 320;
+  for (const part of parts) {
+    if (!buf) {
+      buf = part;
+      continue;
+    }
+    if (buf.length + part.length <= TARGET) {
+      buf += part;
+      continue;
+    }
+    if (buf.length >= TARGET || buf.length + part.length > HARD) {
+      flush();
+      buf = part;
+      continue;
+    }
+    buf += part;
+  }
+  flush();
+  return chunks;
+}
+
+async function telegramTextToSpeechChunks(params: {
+  text: string;
+  cfg: OpenClawConfig;
+  config: ResolvedTtsConfig;
+  outputDir: string;
+  maxChunkSeconds: number;
+  fishReferenceId?: string;
+}): Promise<string[]> {
+  const { text, config, outputDir, maxChunkSeconds, fishReferenceId } = params;
+  const baseChunks = splitTtsTextIntoChunks(text);
+  const chunks = baseChunks.length ? baseChunks : [text];
+  const audioPaths: string[] = [];
+
+  const synthOne = async (chunkText: string, index: number, depth = 0) => {
+    const outPath = path.join(outputDir, `voice-${Date.now()}-${index}-${depth}.ogg`);
+    const res = await voiceChainWorkerTTS({
+      text: chunkText,
+      outputPath: outPath,
+      config: config.edge,
+      fishReferenceId,
+    });
+    const dur = res?.durationSec;
+    if (typeof dur === "number" && dur > maxChunkSeconds && chunkText.length > 40 && depth < 4) {
+      const mid = Math.floor(chunkText.length / 2);
+      let cut = mid;
+      const ws = chunkText.lastIndexOf(" ", mid);
+      if (ws > 20) {
+        cut = ws;
+      }
+      const left = chunkText.slice(0, cut).trim();
+      const right = chunkText.slice(cut).trim();
+      if (left && right) {
+        await synthOne(left, index, depth + 1);
+        await synthOne(right, index + 0.5, depth + 1);
+        return;
+      }
+    }
+    audioPaths.push(outPath);
+  };
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunkText = chunks[i];
+    if (!chunkText) {
+      continue;
+    }
+    await synthOne(chunkText, i + 1);
+  }
+
+  audioPaths.sort((a, b) => a.localeCompare(b));
+  return audioPaths;
+}
+
+function resolveUserTextForTtsStyle(params: {
+  userTextForTtsStyle?: string;
+  textForAudio?: string;
+  ttsText?: string;
+}): string {
+  const { userTextForTtsStyle, textForAudio, ttsText } = params;
+  if (typeof userTextForTtsStyle === "string" && userTextForTtsStyle.trim()) {
+    return userTextForTtsStyle;
+  }
+  return textForAudio ?? ttsText ?? "";
 }
 
 export const OPENAI_TTS_MODELS = ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"] as const;
@@ -1164,21 +1391,39 @@ export async function textToSpeech(params: {
   prefsPath?: string;
   channel?: string;
   overrides?: TtsDirectiveOverrides;
+  userTextForTtsStyle?: string;
 }): Promise<TtsResult> {
   const config = resolveTtsConfig(params.cfg);
   const prefsPath = params.prefsPath ?? resolveTtsPrefsPath(config);
   const channelId = resolveChannelId(params.channel);
   const output = resolveOutputFormat(channelId);
 
-  if (params.text.length > config.maxTextLength) {
+  const directives = parseTtsDirectives(params.text, config.modelOverrides);
+  const effectiveText = (directives.cleanedText ?? params.text).trim() || params.text;
+  const mergedOverrides: TtsDirectiveOverrides = {
+    ...directives.overrides,
+    ...params.overrides,
+  };
+
+  if (channelId === "telegram" && mergedOverrides.fishStyle == null) {
+    const styleSourceText = params.userTextForTtsStyle;
+    const fishPickFromUser = styleSourceText
+      ? resolveFishReferenceIdFromText(prefsPath, styleSourceText)
+      : null;
+    if (fishPickFromUser?.label) {
+      mergedOverrides.fishStyle = fishPickFromUser.label;
+    }
+  }
+
+  if (effectiveText.length > config.maxTextLength) {
     return {
       success: false,
-      error: `Text too long (${params.text.length} chars, max ${config.maxTextLength})`,
+      error: `Text too long (${effectiveText.length} chars, max ${config.maxTextLength})`,
     };
   }
 
   const userProvider = getTtsProvider(config, prefsPath);
-  const overrideProvider = params.overrides?.provider;
+  const overrideProvider = mergedOverrides?.provider;
   const provider = overrideProvider ?? userProvider;
   const providers = resolveTtsProviderOrder(provider);
 
@@ -1187,6 +1432,11 @@ export async function textToSpeech(params: {
   for (const provider of providers) {
     const providerStart = Date.now();
     try {
+      if (channelId === "telegram" && provider !== "edge") {
+        lastError = `${provider}: disabled for telegram (voice-chain worker only)`;
+        continue;
+      }
+
       if (provider === "edge") {
         if (!config.edge.enabled) {
           lastError = "edge: disabled";
@@ -1197,12 +1447,25 @@ export async function textToSpeech(params: {
         let edgeOutputFormat = resolveEdgeOutputFormat(config);
         const fallbackEdgeOutputFormat =
           edgeOutputFormat !== DEFAULT_EDGE_OUTPUT_FORMAT ? DEFAULT_EDGE_OUTPUT_FORMAT : undefined;
+        const styleSourceText = params.userTextForTtsStyle ?? effectiveText;
 
         const attemptEdgeTts = async (outputFormat: string) => {
-          const extension = inferEdgeExtension(outputFormat);
+          const extension = channelId === "telegram" ? ".ogg" : inferEdgeExtension(outputFormat);
           const audioPath = path.join(tempDir, `voice-${Date.now()}${extension}`);
+          if (channelId === "telegram") {
+            const fishPick = mergedOverrides?.fishStyle
+              ? resolveFishReferenceIdFromStyle(prefsPath, mergedOverrides.fishStyle)
+              : resolveFishReferenceIdFromText(prefsPath, styleSourceText);
+            await voiceChainWorkerTTS({
+              text: effectiveText,
+              outputPath: audioPath,
+              config: config.edge,
+              fishReferenceId: fishPick?.id,
+            });
+            return { audioPath, outputFormat: "voice-chain-worker" };
+          }
           await edgeTTS({
-            text: params.text,
+            text: effectiveText,
             outputPath: audioPath,
             config: {
               ...config.edge,
@@ -1263,17 +1526,17 @@ export async function textToSpeech(params: {
 
       let audioBuffer: Buffer;
       if (provider === "elevenlabs") {
-        const voiceIdOverride = params.overrides?.elevenlabs?.voiceId;
-        const modelIdOverride = params.overrides?.elevenlabs?.modelId;
+        const voiceIdOverride = mergedOverrides?.elevenlabs?.voiceId;
+        const modelIdOverride = mergedOverrides?.elevenlabs?.modelId;
         const voiceSettings = {
           ...config.elevenlabs.voiceSettings,
-          ...params.overrides?.elevenlabs?.voiceSettings,
+          ...mergedOverrides?.elevenlabs?.voiceSettings,
         };
-        const seedOverride = params.overrides?.elevenlabs?.seed;
-        const normalizationOverride = params.overrides?.elevenlabs?.applyTextNormalization;
-        const languageOverride = params.overrides?.elevenlabs?.languageCode;
+        const seedOverride = mergedOverrides?.elevenlabs?.seed;
+        const normalizationOverride = mergedOverrides?.elevenlabs?.applyTextNormalization;
+        const languageOverride = mergedOverrides?.elevenlabs?.languageCode;
         audioBuffer = await elevenLabsTTS({
-          text: params.text,
+          text: effectiveText,
           apiKey,
           baseUrl: config.elevenlabs.baseUrl,
           voiceId: voiceIdOverride ?? config.elevenlabs.voiceId,
@@ -1286,10 +1549,10 @@ export async function textToSpeech(params: {
           timeoutMs: config.timeoutMs,
         });
       } else {
-        const openaiModelOverride = params.overrides?.openai?.model;
-        const openaiVoiceOverride = params.overrides?.openai?.voice;
+        const openaiModelOverride = mergedOverrides?.openai?.model;
+        const openaiVoiceOverride = mergedOverrides?.openai?.voice;
         audioBuffer = await openaiTTS({
-          text: params.text,
+          text: effectiveText,
           apiKey,
           model: openaiModelOverride ?? config.openai.model,
           voice: openaiVoiceOverride ?? config.openai.voice,
@@ -1299,7 +1562,6 @@ export async function textToSpeech(params: {
       }
 
       const latencyMs = Date.now() - providerStart;
-
       const tempDir = mkdtempSync(path.join(tmpdir(), "tts-"));
       const audioPath = path.join(tempDir, `voice-${Date.now()}${output.extension}`);
       writeFileSync(audioPath, audioBuffer);
@@ -1430,6 +1692,7 @@ export async function maybeApplyTtsToPayload(params: {
   kind?: "tool" | "block" | "final";
   inboundAudio?: boolean;
   ttsAuto?: string;
+  userTextForTtsStyle?: string;
 }): Promise<ReplyPayload> {
   const config = resolveTtsConfig(params.cfg);
   const prefsPath = resolveTtsPrefsPath(config);
@@ -1482,7 +1745,7 @@ export async function maybeApplyTtsToPayload(params: {
   if (text.includes("MEDIA:")) {
     return nextPayload;
   }
-  if (ttsText.trim().length < 10) {
+  if (autoMode !== "always" && ttsText.trim().length < 10) {
     return nextPayload;
   }
 
@@ -1492,13 +1755,11 @@ export async function maybeApplyTtsToPayload(params: {
 
   if (textForAudio.length > maxLength) {
     if (!isSummarizationEnabled(prefsPath)) {
-      // Truncate text when summarization is disabled
       logVerbose(
         `TTS: truncating long text (${textForAudio.length} > ${maxLength}), summarization disabled.`,
       );
       textForAudio = `${textForAudio.slice(0, maxLength - 3)}...`;
     } else {
-      // Summarize text when enabled
       try {
         const summary = await summarizeText({
           text: textForAudio,
@@ -1524,12 +1785,64 @@ export async function maybeApplyTtsToPayload(params: {
   }
 
   const ttsStart = Date.now();
+  const channelId = resolveChannelId(params.channel);
+  const styleSourceText = resolveUserTextForTtsStyle({
+    userTextForTtsStyle: params.userTextForTtsStyle,
+    textForAudio,
+    ttsText,
+  });
+
+  if (channelId === "telegram") {
+    try {
+      const tempDir = mkdtempSync(path.join(tmpdir(), "tts-telegram-chunks-"));
+      scheduleCleanup(tempDir);
+      const fishPick = directives.overrides?.fishStyle
+        ? resolveFishReferenceIdFromStyle(prefsPath, directives.overrides.fishStyle)
+        : resolveFishReferenceIdFromText(prefsPath, styleSourceText);
+      const audioPaths = await telegramTextToSpeechChunks({
+        text: textForAudio,
+        cfg: params.cfg,
+        config,
+        outputDir: tempDir,
+        maxChunkSeconds: 28,
+        fishReferenceId: fishPick?.id,
+      });
+      if (audioPaths.length > 0) {
+        lastTtsAttempt = {
+          timestamp: Date.now(),
+          success: true,
+          textLength: text.length,
+          summarized: wasSummarized,
+          provider: "edge",
+          latencyMs: Date.now() - ttsStart,
+        };
+        return {
+          ...nextPayload,
+          mediaUrls: audioPaths,
+          audioAsVoice: true,
+        };
+      }
+    } catch (err) {
+      const error = err as Error;
+      lastTtsAttempt = {
+        timestamp: Date.now(),
+        success: false,
+        textLength: text.length,
+        summarized: wasSummarized,
+        error: `telegram chunks: ${error.message}`,
+      };
+      logVerbose(`TTS: telegram chunked conversion failed: ${error.message}`);
+      return nextPayload;
+    }
+  }
+
   const result = await textToSpeech({
     text: textForAudio,
     cfg: params.cfg,
     prefsPath,
     channel: params.channel,
     overrides: directives.overrides,
+    userTextForTtsStyle: styleSourceText,
   });
 
   if (result.success && result.audioPath) {
@@ -1542,7 +1855,6 @@ export async function maybeApplyTtsToPayload(params: {
       latencyMs: result.latencyMs,
     };
 
-    const channelId = resolveChannelId(params.channel);
     const shouldVoice = channelId === "telegram" && result.voiceCompatible === true;
     const finalPayload = {
       ...nextPayload,

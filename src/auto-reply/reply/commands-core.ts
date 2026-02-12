@@ -21,6 +21,7 @@ import {
 } from "./commands-info.js";
 import { handleModelsCommand } from "./commands-models.js";
 import { handlePluginCommand } from "./commands-plugin.js";
+import { handleReadCommand } from "./commands-read.js";
 import {
   handleAbortTrigger,
   handleActivationCommand,
@@ -46,6 +47,7 @@ export async function handleCommands(params: HandleCommandsParams): Promise<Comm
       handleUsageCommand,
       handleRestartCommand,
       handleTtsCommands,
+      handleReadCommand,
       handleHelpCommand,
       handleCommandsListCommand,
       handleStatusCommand,

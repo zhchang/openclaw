@@ -1,6 +1,6 @@
 # Post-install (wire into OpenClaw)
 
-This skill installs and runs a **Fish-only local worker** (default: `127.0.0.1:18798`).
+This skill installs and runs a **Fish-only local TypeScript+Fastify worker** (default: `127.0.0.1:18799`, so it can run in parallel with older workers).
 
 To make OpenClaw actually _use_ it for Telegram voice replies, you must wire two places:
 
@@ -16,20 +16,25 @@ After running the ensure script, edit the worker plist and set:
 - `FISH_API_KEY` (required)
 - `FISH_REFERENCE_ID` (optional default voice; recommended)
 
-Plist path (macOS):
+Service path:
 
-- `$HOME/Library/LaunchAgents/ai.openclaw.fish-telegram-tts.plist`
+- macOS launchd plist: `$HOME/Library/LaunchAgents/ai.openclaw.fish-telegram-tts-ts.plist`
+- Linux systemd user unit: `$HOME/.config/systemd/user/ai.openclaw.fish-telegram-tts-ts.service`
 
 Restart:
 
 ```bash
-launchctl kickstart -k "gui/$(id -u)/ai.openclaw.fish-telegram-tts"
+# macOS
+launchctl kickstart -k "gui/$(id -u)/ai.openclaw.fish-telegram-tts-ts"
+
+# Linux
+systemctl --user restart ai.openclaw.fish-telegram-tts-ts.service
 ```
 
 Health check:
 
 ```bash
-curl -s http://127.0.0.1:18798/health
+curl -s http://127.0.0.1:18799/health
 ```
 
 ## B) Wire core Telegram TTS to the Fish worker
@@ -42,7 +47,7 @@ Goal: when Telegram needs a voice note, **call the fish worker** endpoint and co
 
 2. Ensure it prefers the fish worker endpoint:
 
-- `POST ${FISH_TG_TTS_WORKER_URL:-http://127.0.0.1:18798}/tts_fish` with JSON `{ text, fishReferenceId }`
+- `POST ${FISH_TG_TTS_WORKER_URL:-http://127.0.0.1:18799}/tts_fish` with JSON `{ text, fishReferenceId }`
 
 3. Recommendation:
 
@@ -65,7 +70,7 @@ Goal: Chang-only `/read` should ensure the worker exists before requesting audio
 
 2. Add a helper that:
 
-- checks `GET http://127.0.0.1:18798/health`
+- checks `GET http://127.0.0.1:18799/health`
 - if not OK, runs the ensure script:
   - default path: `$SKILL_DIR/scripts/ensure_voicechain_worker_fish_only.sh`
   - OR a configurable env var (recommended): `FISH_TG_TTS_ENSURE_SCRIPT`

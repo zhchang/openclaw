@@ -1,6 +1,6 @@
 ---
 name: fish-telegram-tts
-description: Telegram voice-note STT+TTS pipeline using a local Fish-only voice worker. Use for building/maintaining Chang’s Telegram fish-only TTS/STT flow: (1) Fish TTS only (no edge/say fallbacks), (2) no RVC, (3) ensure a local voice worker is running (install in-place if missing), (4) support Chang’s default Fish styles (御姐/台湾腔/嗲腔/福建腔/甜美腔) and keep Telegram output as voice bubbles (ogg/opus).
+description: Telegram voice-note STT+TTS pipeline using a local Fish-only voice worker. Use for building/maintaining Chang’s Telegram fish-only TTS/STT flow: (1) Fish TTS only (no edge/say fallbacks), (2) no RVC, (3) ensure a local TypeScript+Fastify fish worker is running on a dedicated port (install in-place if missing), (4) auto-detect macOS vs Linux and install/start with launchd or systemd user service, (5) support Chang’s default Fish styles (御姐/台湾腔/嗲腔/福建腔/甜美腔) and keep Telegram output as voice bubbles (ogg/opus).
 ---
 
 # Fish Telegram TTS (fish-only)
@@ -47,10 +47,15 @@ Examples that should trigger this skill:
 
 Use `scripts/ensure_voicechain_worker_fish_only.sh` to (idempotent):
 
-1. Check `GET http://127.0.0.1:18798/health`.
+1. Check `GET http://127.0.0.1:18799/health`.
 2. If not healthy:
-   - Install a fish-only worker + launchd plist
-   - Kickstart it with `launchctl kickstart -k ...`
+   - Install a **TypeScript + Fastify** fish-only worker in `~/.openclaw/workspace/vc_fish_ts`
+   - Build it with npm
+   - Support nvm-managed Node via launcher script (service does not depend on interactive zsh profile)
+   - If node/npm is missing, prompt whether to install nvm and Node LTS
+   - Auto-detect OS and install/start service:
+     - macOS: launchd (`ai.openclaw.fish-telegram-tts-ts`)
+     - Linux: systemd user unit (`ai.openclaw.fish-telegram-tts-ts.service`)
 3. Re-check `/health`.
 
 ### Run
@@ -74,7 +79,7 @@ Read:
 ### A) TTS (worker)
 
 ```bash
-curl -s http://127.0.0.1:18798/health
+curl -s http://127.0.0.1:18799/health
 ```
 
 ### B) Telegram voice bubble end-to-end
